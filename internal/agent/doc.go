@@ -1,2 +1,2 @@
-// Package agent contains the device poll loop, state store, and retry backoff.
+// Package agent contains the device configuration, state, retry, and decision logic.
 package agent
