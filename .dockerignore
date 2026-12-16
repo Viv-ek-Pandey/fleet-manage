@@ -1,0 +1,12 @@
+.git
+.DS_Store
+bin/
+build/
+dist/
+*.db
+*.db-shm
+*.db-wal
+data/
+state/
+local-state/
+.local-state/
