@@ -48,8 +48,8 @@ func TestMigrationsAndSQLiteConstraints(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM schema_migrations").Scan(&migrationCount); err != nil {
 		t.Fatal(err)
 	}
-	if migrationCount != 1 {
-		t.Fatalf("migration count after restart = %d, want 1", migrationCount)
+	if migrationCount != 2 {
+		t.Fatalf("migration count after restart = %d, want 2", migrationCount)
 	}
 
 	_, err = db.ExecContext(ctx, `INSERT INTO sites(id, name, timezone, created_at, updated_at, updated_by)
