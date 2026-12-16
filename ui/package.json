@@ -1,0 +1,5 @@
+{
+  "name": "fleet-config-ui",
+  "private": true,
+  "type": "module"
+}

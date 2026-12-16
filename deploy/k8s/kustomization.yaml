@@ -8,6 +8,8 @@ resources:
   - serviceaccount.yaml
   - deployment.yaml
   - service.yaml
+  - ui-deployment.yaml
+  - ui-service.yaml
   - ingress.yaml
   - agent-configmap.yaml
   - agent-service.yaml

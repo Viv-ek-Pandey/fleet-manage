@@ -11,7 +11,7 @@ case "$import_mode" in
 esac
 
 if (($# == 0)); then
-    components=(api agent)
+    components=(api agent ui)
 else
     components=("$@")
 fi
@@ -27,8 +27,12 @@ for component in "${components[@]}"; do
             docker build --file deploy/docker/agent.Dockerfile --tag fleet/agent:dev .
             images+=(fleet/agent:dev)
             ;;
+        ui)
+            docker build --file deploy/docker/ui.Dockerfile --tag fleet/ui:dev .
+            images+=(fleet/ui:dev)
+            ;;
         *)
-            printf 'Unsupported component: %s (currently available: api, agent)\n' "$component" >&2
+            printf 'Unsupported component: %s (currently available: api, agent, ui)\n' "$component" >&2
             exit 2
             ;;
     esac
