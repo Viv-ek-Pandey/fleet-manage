@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agent-config
+  namespace: fleet
+data:
+  FLEET_API_URL: http://api.fleet.svc.cluster.local:8080
+  FLEET_DEVICE_IDS: cam-01,cam-02,sensor-01
+  FLEET_POLL_INTERVAL: 10s
+  FLEET_STATE_DIR: /var/lib/agent
+  FLEET_LOG_LEVEL: info

@@ -9,3 +9,8 @@ resources:
   - deployment.yaml
   - service.yaml
   - ingress.yaml
+  - agent-configmap.yaml
+  - agent-service.yaml
+  - agent-serviceaccount.yaml
+  - agent-statefulset.yaml
+  - seed-job.yaml

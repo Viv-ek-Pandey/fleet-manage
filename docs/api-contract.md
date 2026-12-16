@@ -48,6 +48,7 @@ Content type `application/problem+json`.
 | 428 | `precondition_required` | Config write or rollback without `If-Match` |
 | 500 | `internal` | Unexpected. Details only in logs, never in the response |
 | 503 | `unavailable` | Only from `/readyz` (and while draining on SIGTERM) |
+|405 |method_not_allowed |
 
 ## 3. Config documents and validation
 
