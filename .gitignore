@@ -1,0 +1,18 @@
+# Go build outputs
+/bin/
+/build/
+/dist/
+*.exe
+*.test
+*.out
+
+# Local databases and SQLite sidecars
+*.db
+*.db-shm
+*.db-wal
+
+# Local state
+/data/
+/state/
+/local-state/
+/.local-state/
