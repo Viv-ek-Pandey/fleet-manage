@@ -27,6 +27,10 @@ type fakeRepository struct {
 	createSiteCalls    int
 	createDeviceCalls  int
 	createDeviceResult *DeviceWithConfig
+	activeDevice       *Device
+	activeCalls        int
+	updateCalls        int
+	updateResult       *VersionUpdate
 }
 
 func (f *fakeRepository) CreateSite(context.Context, *Site) (*Site, error) {
@@ -69,6 +73,31 @@ func (f *fakeRepository) UpdateDevice(context.Context, string, string, string, s
 
 func (f *fakeRepository) DeleteDevice(context.Context, string, string, string) error {
 	return ErrNotFound
+}
+
+func (f *fakeRepository) GetActiveDevice(context.Context, string) (*Device, error) {
+	f.activeCalls++
+	if f.activeDevice != nil {
+		return f.activeDevice, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (f *fakeRepository) GetCurrentVersion(context.Context, string) (*Version, error) {
+	return nil, ErrNotFound
+}
+
+func (f *fakeRepository) GetVersion(context.Context, string, int) (*Version, error) {
+	return nil, ErrNotFound
+}
+
+func (f *fakeRepository) ListVersions(context.Context, string, int, int) (*HistoryPage, error) {
+	return &HistoryPage{Items: []Version{}}, nil
+}
+
+func (f *fakeRepository) UpdateVersion(context.Context, string, int, json.RawMessage, string, string, string, *int) (*VersionUpdate, error) {
+	f.updateCalls++
+	return f.updateResult, nil
 }
 
 func TestServiceValidationBeforeRepository(t *testing.T) {
@@ -251,5 +280,38 @@ func TestDeviceCrossTypeValidationErrorsUseConfigPrefix(t *testing.T) {
 		if !strings.HasPrefix(fieldError.Field, "config.") {
 			t.Fatalf("field = %q, want config prefix", fieldError.Field)
 		}
+	}
+}
+
+func TestConfigServiceCheckOrderAndNoOp(t *testing.T) {
+	currentConfig := json.RawMessage(`{"capture_interval_s":30,"light_mode":"auto","upload_bandwidth_kbps":512,"night_mode":{"enabled":true,"start":"22:00","end":"05:00"}}`)
+	currentVersion := &Version{DeviceID: "camera-1", Version: 7, Config: currentConfig, Author: "alice", Message: "Initial", CreatedAt: "2026-12-16T10:00:00Z"}
+	repository := &fakeRepository{
+		activeDevice: &Device{ID: "camera-1", Type: domain.DeviceTypeCamera, CurrentVersion: 7},
+		updateResult: &VersionUpdate{Version: currentVersion, Created: false},
+	}
+	service := NewService(repository, fixedClock{now: time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)})
+
+	result, err := service.UpdateConfig(context.Background(), "alice", "camera-1", 7, currentConfig, "")
+	if err != nil {
+		t.Fatalf("identical update: %v", err)
+	}
+	if result.Created {
+		t.Fatal("identical update created a version")
+	}
+	if repository.activeCalls != 1 || repository.updateCalls != 1 {
+		t.Fatalf("calls: active=%d update=%d", repository.activeCalls, repository.updateCalls)
+	}
+
+	repository.activeDevice = nil
+	repository.activeCalls = 0
+	repository.updateCalls = 0
+	_, err = service.UpdateConfig(context.Background(), "alice", "missing", 7,
+		json.RawMessage(`{"capture_interval_s":4,"light_mode":"auto","upload_bandwidth_kbps":512,"night_mode":{"enabled":false,"start":"22:00","end":"05:00"}}`), "")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing device error = %v, want not found", err)
+	}
+	if repository.activeCalls != 1 || repository.updateCalls != 0 {
+		t.Fatalf("check order calls: active=%d update=%d", repository.activeCalls, repository.updateCalls)
 	}
 }

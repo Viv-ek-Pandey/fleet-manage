@@ -11,9 +11,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/Viv-ek-Pandey/fleet-config-service/internal/domain"
 )
 
 const readinessPingTimeout = time.Second
@@ -90,6 +93,16 @@ type deviceUpdateRequest struct {
 	Name string `json:"name"`
 }
 
+type configUpdateRequest struct {
+	Config  json.RawMessage `json:"config"`
+	Message string          `json:"message"`
+}
+
+type rollbackRequest struct {
+	ToVersion json.RawMessage `json:"to_version"`
+	Message   string          `json:"message"`
+}
+
 func (h *HTTPHandler) route(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
@@ -135,6 +148,46 @@ func (h *HTTPHandler) route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(parts) == 5 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "devices" {
+		id := parts[3]
+		suffix := parts[4]
+		switch {
+		case suffix == "config":
+			if r.Method == http.MethodGet {
+				h.getCurrentConfig(w, r, id)
+			} else if r.Method == http.MethodPut {
+				h.updateConfig(w, r, id)
+			} else {
+				h.methodNotAllowed(w, requestID, "GET, PUT")
+			}
+		case suffix == "versions":
+			if r.Method == http.MethodGet {
+				h.listVersions(w, r, id)
+			} else {
+				h.methodNotAllowed(w, requestID, "GET")
+			}
+		case suffix == "rollback":
+			if r.Method == http.MethodPost {
+				h.rollback(w, r, id)
+			} else {
+				h.methodNotAllowed(w, requestID, "POST")
+			}
+		default:
+			h.notFound(w, requestID)
+		}
+		return
+	}
+
+	if len(parts) == 6 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "devices" && parts[4] == "versions" {
+		id := parts[3]
+		if r.Method != http.MethodGet {
+			h.methodNotAllowed(w, requestID, "GET")
+			return
+		}
+		h.getVersion(w, r, id, parts[5])
+		return
+	}
+
 	if len(parts) == 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "devices" {
 		id := parts[3]
 		switch r.Method {
@@ -155,7 +208,7 @@ func (h *HTTPHandler) route(w http.ResponseWriter, r *http.Request) {
 
 func (h *HTTPHandler) methodNotAllowed(w http.ResponseWriter, requestID, allow string) {
 	w.Header().Set("Allow", allow)
-	_ = WriteProblem(w, requestID, http.StatusMethodNotAllowed, "bad_request", "Method not allowed", "The requested method is not allowed")
+	_ = WriteProblem(w, requestID, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed", "The requested method is not allowed")
 }
 
 func (h *HTTPHandler) notFound(w http.ResponseWriter, requestID string) {
@@ -197,18 +250,25 @@ func (h *HTTPHandler) requireAuthor(w http.ResponseWriter, r *http.Request) (str
 func (h *HTTPHandler) writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
 	var validation *ValidationError
+	var conflict *VersionConflictError
 	switch {
 	case errors.Is(err, ErrInvalidAuthor):
 		_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "X-User must contain 1 to 64 printable characters")
 	case errors.As(err, &validation):
+		detail := fmt.Sprintf("%d fields are invalid", len(validation.Errors))
+		if len(validation.Errors) == 1 {
+			detail = "1 field is invalid"
+		}
 		_ = WriteProblemWithErrors(w, requestID, http.StatusUnprocessableEntity, "validation_failed", "Validation failed",
-			fmt.Sprintf("%d fields are invalid", len(validation.Errors)), validation.Errors)
+			detail, validation.Errors)
 	case errors.Is(err, ErrNotFound):
 		h.notFound(w, requestID)
 	case errors.Is(err, ErrAlreadyExists):
 		_ = WriteProblem(w, requestID, http.StatusConflict, "already_exists", "Already exists", "The resource ID has already been used")
 	case errors.Is(err, ErrSiteNotEmpty):
 		_ = WriteProblem(w, requestID, http.StatusConflict, "site_not_empty", "Site not empty", "The site has active devices")
+	case errors.As(err, &conflict):
+		_ = WriteConflictProblem(w, requestID, conflict.Current)
 	default:
 		h.logger.Error("request failed", "request_id", requestID, "error", err)
 		_ = WriteProblem(w, requestID, http.StatusInternalServerError, "internal", "Internal server error", "An unexpected error occurred")
@@ -345,13 +405,202 @@ func (h *HTTPHandler) deleteDevice(w http.ResponseWriter, r *http.Request, _ str
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func parseStrongIfMatch(value string) (int, bool) {
+	value = strings.TrimSpace(value)
+	if len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
+		return 0, false
+	}
+	number := value[1 : len(value)-1]
+	if number == "" {
+		return 0, false
+	}
+	for _, char := range number {
+		if char < '0' || char > '9' {
+			return 0, false
+		}
+	}
+	parsed, err := strconv.Atoi(number)
+	return parsed, err == nil && parsed > 0
+}
+
+func ifNoneMatchMatches(header string, version int) bool {
+	if strings.TrimSpace(header) == "*" {
+		return true
+	}
+	target := strconv.Itoa(version)
+	for _, token := range strings.Split(header, ",") {
+		token = strings.TrimSpace(token)
+		token = strings.TrimPrefix(token, "W/")
+		token = strings.TrimSpace(token)
+		if token == `"`+target+`"` {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *HTTPHandler) getCurrentConfig(w http.ResponseWriter, r *http.Request, id string) {
+	version, deviceType, err := h.service.GetCurrentVersion(r.Context(), id)
+	if err != nil {
+		h.writeServiceError(w, r, err)
+		return
+	}
+	etag := fmt.Sprintf(`"%d"`, version.Version)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Device-Type", deviceType)
+	w.Header().Set("Cache-Control", "no-cache")
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), version.Version) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	h.writeJSON(w, r, http.StatusOK, version)
+}
+
+func (h *HTTPHandler) updateConfig(w http.ResponseWriter, r *http.Request, id string) {
+	requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
+	author, ok := h.requireAuthor(w, r)
+	if !ok {
+		return
+	}
+	var body configUpdateRequest
+	if !h.decodeEnvelope(w, r, &body) {
+		return
+	}
+	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+	if ifMatch == "" {
+		_ = WriteProblem(w, requestID, http.StatusPreconditionRequired, "precondition_required", "Precondition required", "If-Match is required")
+		return
+	}
+	baseVersion, valid := parseStrongIfMatch(ifMatch)
+	if !valid {
+		_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "Malformed If-Match")
+		return
+	}
+	result, err := h.service.UpdateConfig(r.Context(), author, id, baseVersion, body.Config, body.Message)
+	if err != nil {
+		h.writeServiceError(w, r, err)
+		return
+	}
+	etag := fmt.Sprintf(`"%d"`, result.Version.Version)
+	w.Header().Set("ETag", etag)
+	if result.Created {
+		w.Header().Set("Location", fmt.Sprintf("/api/v1/devices/%s/versions/%d", id, result.Version.Version))
+		h.writeJSON(w, r, http.StatusCreated, result.Version)
+		return
+	}
+	h.writeJSON(w, r, http.StatusOK, result.Version)
+}
+
+func (h *HTTPHandler) rollback(w http.ResponseWriter, r *http.Request, id string) {
+	requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
+	author, ok := h.requireAuthor(w, r)
+	if !ok {
+		return
+	}
+	var body rollbackRequest
+	if !h.decodeEnvelope(w, r, &body) {
+		return
+	}
+	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+	if ifMatch == "" {
+		_ = WriteProblem(w, requestID, http.StatusPreconditionRequired, "precondition_required", "Precondition required", "If-Match is required")
+		return
+	}
+	baseVersion, valid := parseStrongIfMatch(ifMatch)
+	if !valid {
+		_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "Malformed If-Match")
+		return
+	}
+	toVersion, err := parsePositiveRawInteger(body.ToVersion)
+	if err != nil {
+		h.writeServiceError(w, r, &ValidationError{Errors: []domain.FieldError{{Field: "to_version", Message: "must be a positive integer"}}})
+		return
+	}
+	result, err := h.service.Rollback(r.Context(), author, id, baseVersion, toVersion, body.Message)
+	if err != nil {
+		h.writeServiceError(w, r, err)
+		return
+	}
+	etag := fmt.Sprintf(`"%d"`, result.Version.Version)
+	w.Header().Set("ETag", etag)
+	if result.Created {
+		w.Header().Set("Location", fmt.Sprintf("/api/v1/devices/%s/versions/%d", id, result.Version.Version))
+		h.writeJSON(w, r, http.StatusCreated, result.Version)
+		return
+	}
+	h.writeJSON(w, r, http.StatusOK, result.Version)
+}
+
+func parsePositiveRawInteger(raw json.RawMessage) (int, error) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return 0, fmt.Errorf("missing integer")
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0, err
+	}
+	parsed, err := strconv.Atoi(number.String())
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("invalid positive integer")
+	}
+	return parsed, nil
+}
+
+func (h *HTTPHandler) listVersions(w http.ResponseWriter, r *http.Request, id string) {
+	requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
+	limit := 20
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "Invalid limit")
+			return
+		}
+		if parsed > 100 {
+			_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "limit must not exceed 100")
+			return
+		}
+		limit = parsed
+	}
+	before := 0
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "Invalid before")
+			return
+		}
+		before = parsed
+	}
+	page, err := h.service.ListVersions(r.Context(), id, limit, before)
+	if err != nil {
+		h.writeServiceError(w, r, err)
+		return
+	}
+	h.writeJSON(w, r, http.StatusOK, page)
+}
+
+func (h *HTTPHandler) getVersion(w http.ResponseWriter, r *http.Request, id, raw string) {
+	requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
+	versionNumber, err := strconv.Atoi(raw)
+	if err != nil || versionNumber <= 0 {
+		_ = WriteProblem(w, requestID, http.StatusBadRequest, "bad_request", "Bad request", "Invalid version")
+		return
+	}
+	version, err := h.service.GetVersion(r.Context(), id, versionNumber)
+	if err != nil {
+		h.writeServiceError(w, r, err)
+		return
+	}
+	h.writeJSON(w, r, http.StatusOK, version)
+}
+
 func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.requestIDs(h.requestLogging(h.recoverPanics(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			if r.Method != http.MethodGet {
 				requestID, _ := r.Context().Value(requestIDContextKey{}).(string)
 				w.Header().Set("Allow", "GET")
-				_ = WriteProblem(w, requestID, http.StatusMethodNotAllowed, "bad_request", "Method not allowed", "The requested method is not allowed")
+				_ = WriteProblem(w, requestID, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed", "The requested method is not allowed")
 				return
 			}
 			h.mux.ServeHTTP(w, r)

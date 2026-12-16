@@ -40,6 +40,16 @@ type DeviceWithConfig struct {
 	Current Version `json:"current"`
 }
 
+type VersionUpdate struct {
+	Version *Version
+	Created bool
+}
+
+type HistoryPage struct {
+	Items      []Version `json:"items"`
+	NextBefore *int      `json:"next_before"`
+}
+
 type Clock interface {
 	Now() time.Time
 }

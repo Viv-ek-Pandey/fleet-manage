@@ -16,10 +16,21 @@ type Problem struct {
 	Detail    string              `json:"detail"`
 	RequestID string              `json:"request_id"`
 	Errors    []domain.FieldError `json:"errors,omitempty"`
+	Current   *Version            `json:"current,omitempty"`
 }
 
 func WriteProblem(w http.ResponseWriter, requestID string, status int, code, title, detail string) error {
 	return WriteProblemWithErrors(w, requestID, status, code, title, detail, nil)
+}
+
+func WriteConflictProblem(w http.ResponseWriter, requestID string, current *Version) error {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(http.StatusConflict)
+	return json.NewEncoder(w).Encode(Problem{
+		Type: "about:blank", Title: "Version conflict", Status: http.StatusConflict,
+		Code: "version_conflict", Detail: "The supplied If-Match version is stale",
+		RequestID: requestID, Current: current,
+	})
 }
 
 func WriteProblemWithErrors(w http.ResponseWriter, requestID string, status int, code, title, detail string, errors []domain.FieldError) error {

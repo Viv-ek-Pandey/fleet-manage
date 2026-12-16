@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -25,6 +26,11 @@ type Repository interface {
 	ListDevices(ctx context.Context, siteID string) ([]Device, error)
 	UpdateDevice(ctx context.Context, id, name, updatedAt, updatedBy string) (*Device, error)
 	DeleteDevice(ctx context.Context, id, deletedAt, updatedBy string) error
+	GetActiveDevice(ctx context.Context, id string) (*Device, error)
+	GetCurrentVersion(ctx context.Context, id string) (*Version, error)
+	GetVersion(ctx context.Context, id string, version int) (*Version, error)
+	ListVersions(ctx context.Context, id string, limit, before int) (*HistoryPage, error)
+	UpdateVersion(ctx context.Context, id string, baseVersion int, canonical json.RawMessage, author, message, updatedAt string, restoredFrom *int) (*VersionUpdate, error)
 }
 
 type Service struct {
@@ -195,4 +201,89 @@ func (s *Service) DeleteDevice(ctx context.Context, author, id string) error {
 		return err
 	}
 	return s.repository.DeleteDevice(ctx, id, s.timestamp(), author)
+}
+
+func prefixConfigErrors(errors []domain.FieldError) []domain.FieldError {
+	prefixed := make([]domain.FieldError, 0, len(errors))
+	for _, fieldError := range errors {
+		if fieldError.Field == "" {
+			fieldError.Field = "config"
+		} else {
+			fieldError.Field = "config." + fieldError.Field
+		}
+		prefixed = append(prefixed, fieldError)
+	}
+	return prefixed
+}
+
+func (s *Service) GetCurrentVersion(ctx context.Context, id string) (*Version, string, error) {
+	device, err := s.repository.GetActiveDevice(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	version, err := s.repository.GetCurrentVersion(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	return version, device.Type, nil
+}
+
+func (s *Service) UpdateConfig(ctx context.Context, author, id string, baseVersion int, raw json.RawMessage, message string) (*VersionUpdate, error) {
+	if err := validateAuthor(author); err != nil {
+		return nil, err
+	}
+	device, err := s.repository.GetActiveDevice(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if utf8.RuneCountInString(message) > 500 {
+		return nil, &ValidationError{Errors: []domain.FieldError{{Field: "message", Message: "must be at most 500 characters"}}}
+	}
+	canonical, configErrors := domain.ParseAndValidate(device.Type, raw)
+	if len(configErrors) != 0 {
+		return nil, &ValidationError{Errors: prefixConfigErrors(configErrors)}
+	}
+	return s.repository.UpdateVersion(ctx, id, baseVersion, canonical, author, message, s.timestamp(), nil)
+}
+
+func (s *Service) ListVersions(ctx context.Context, id string, limit, before int) (*HistoryPage, error) {
+	if _, err := s.repository.GetActiveDevice(ctx, id); err != nil {
+		return nil, err
+	}
+	return s.repository.ListVersions(ctx, id, limit, before)
+}
+
+func (s *Service) GetVersion(ctx context.Context, id string, version int) (*Version, error) {
+	if _, err := s.repository.GetActiveDevice(ctx, id); err != nil {
+		return nil, err
+	}
+	return s.repository.GetVersion(ctx, id, version)
+}
+
+func (s *Service) Rollback(ctx context.Context, author, id string, baseVersion, toVersion int, message string) (*VersionUpdate, error) {
+	if err := validateAuthor(author); err != nil {
+		return nil, err
+	}
+	if toVersion <= 0 {
+		return nil, &ValidationError{Errors: []domain.FieldError{{Field: "to_version", Message: "must be a positive integer"}}}
+	}
+	device, err := s.repository.GetActiveDevice(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	source, err := s.repository.GetVersion(ctx, id, toVersion)
+	if err != nil {
+		return nil, err
+	}
+	if utf8.RuneCountInString(message) > 500 {
+		return nil, &ValidationError{Errors: []domain.FieldError{{Field: "message", Message: "must be at most 500 characters"}}}
+	}
+	canonical, configErrors := domain.ParseAndValidate(device.Type, source.Config)
+	if len(configErrors) != 0 {
+		return nil, &ValidationError{Errors: prefixConfigErrors(configErrors)}
+	}
+	if message == "" {
+		message = "Rollback to v" + strconv.Itoa(toVersion)
+	}
+	return s.repository.UpdateVersion(ctx, id, baseVersion, canonical, author, message, s.timestamp(), &toVersion)
 }

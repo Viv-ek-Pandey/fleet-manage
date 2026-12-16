@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 type SQLiteRepository struct {
@@ -250,4 +251,179 @@ func (r *SQLiteRepository) DeleteDevice(ctx context.Context, id, deletedAt, upda
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (r *SQLiteRepository) GetActiveDevice(ctx context.Context, id string) (*Device, error) {
+	var device Device
+	err := r.db.QueryRowContext(ctx, `SELECT d.id,d.site_id,d.name,d.type,d.created_at,d.updated_at,d.updated_by,
+		COALESCE((SELECT MAX(v.version) FROM device_versions v WHERE v.device_id=d.id),0)
+		FROM devices d WHERE d.id=? AND d.deleted_at IS NULL`, id).
+		Scan(&device.ID, &device.SiteID, &device.Name, &device.Type, &device.CreatedAt, &device.UpdatedAt, &device.UpdatedBy, &device.CurrentVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get active device: %w", err)
+	}
+	return &device, nil
+}
+
+func (r *SQLiteRepository) GetCurrentVersion(ctx context.Context, id string) (*Version, error) {
+	row := r.db.QueryRowContext(ctx, `SELECT device_id,version,config,author,message,created_at,restored_from
+		FROM device_versions WHERE device_id=? ORDER BY version DESC LIMIT 1`, id)
+	version, err := scanVersion(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get current version: %w", err)
+	}
+	return version, nil
+}
+
+func (r *SQLiteRepository) GetVersion(ctx context.Context, id string, versionNumber int) (*Version, error) {
+	row := r.db.QueryRowContext(ctx, `SELECT device_id,version,config,author,message,created_at,restored_from
+		FROM device_versions WHERE device_id=? AND version=?`, id, versionNumber)
+	version, err := scanVersion(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get version: %w", err)
+	}
+	return version, nil
+}
+
+func (r *SQLiteRepository) ListVersions(ctx context.Context, id string, limit, before int) (*HistoryPage, error) {
+	query := `SELECT device_id,version,config,author,message,created_at,restored_from
+		FROM device_versions WHERE device_id=?`
+	args := []any{id}
+	if before > 0 {
+		query += ` AND version < ?`
+		args = append(args, before)
+	}
+	query += ` ORDER BY version DESC LIMIT ?`
+	args = append(args, limit+1)
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list versions: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]Version, 0, limit)
+	for rows.Next() {
+		var version Version
+		var config string
+		var restoredFrom sql.NullInt64
+		if err := rows.Scan(&version.DeviceID, &version.Version, &config, &version.Author, &version.Message, &version.CreatedAt, &restoredFrom); err != nil {
+			return nil, fmt.Errorf("scan version: %w", err)
+		}
+		version.Config = json.RawMessage(config)
+		if restoredFrom.Valid {
+			value := int(restoredFrom.Int64)
+			version.RestoredFrom = &value
+		}
+		items = append(items, version)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate versions: %w", err)
+	}
+
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
+	page := &HistoryPage{Items: items, NextBefore: nil}
+	if hasMore && len(items) > 0 {
+		next := items[len(items)-1].Version
+		page.NextBefore = &next
+	}
+	return page, nil
+}
+
+func (r *SQLiteRepository) UpdateVersion(ctx context.Context, id string, baseVersion int, canonical json.RawMessage, author, message, updatedAt string, restoredFrom *int) (*VersionUpdate, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin update version: %w", err)
+	}
+	defer tx.Rollback()
+
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND deleted_at IS NULL)`, id).Scan(&active); err != nil {
+		return nil, fmt.Errorf("check active device in transaction: %w", err)
+	}
+	if !active {
+		return nil, ErrNotFound
+	}
+
+	var current Version
+	var currentConfig string
+	var restoredFromValue sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT device_id,version,config,author,message,created_at,restored_from
+		FROM device_versions WHERE device_id=? ORDER BY version DESC LIMIT 1`, id).
+		Scan(&current.DeviceID, &current.Version, &currentConfig, &current.Author, &current.Message, &current.CreatedAt, &restoredFromValue)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get current version in transaction: %w", err)
+	}
+	current.Config = json.RawMessage(currentConfig)
+	if restoredFromValue.Valid {
+		value := int(restoredFromValue.Int64)
+		current.RestoredFrom = &value
+	}
+
+	if current.Version != baseVersion {
+		return nil, &VersionConflictError{Current: &current}
+	}
+	if jsonBytesEqual(current.Config, canonical) {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit no-op version update: %w", err)
+		}
+		return &VersionUpdate{Version: &current, Created: false}, nil
+	}
+
+	newVersion := current.Version + 1
+	var restore any
+	if restoredFrom != nil {
+		restore = *restoredFrom
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO device_versions(device_id,version,config,author,message,created_at,restored_from)
+		VALUES(?,?,?,?,?,?,?)`, id, newVersion, string(canonical), author, message, updatedAt, restore); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "constraint") {
+			row := tx.QueryRowContext(ctx, `SELECT device_id,version,config,author,message,created_at,restored_from
+				FROM device_versions WHERE device_id=? ORDER BY version DESC LIMIT 1`, id)
+			conflict, scanErr := scanVersion(row)
+			if scanErr == nil {
+				return nil, &VersionConflictError{Current: conflict}
+			}
+		}
+		return nil, fmt.Errorf("insert version: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE devices SET updated_at=?,updated_by=? WHERE id=? AND deleted_at IS NULL`,
+		updatedAt, author, id); err != nil {
+		return nil, fmt.Errorf("update device metadata after version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit version update: %w", err)
+	}
+	created := &Version{
+		DeviceID: id, Version: newVersion, Config: canonical, Author: author,
+		Message: message, CreatedAt: updatedAt, RestoredFrom: restoredFrom,
+	}
+	return &VersionUpdate{Version: created, Created: true}, nil
+}
+
+func jsonBytesEqual(left, right []byte) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
